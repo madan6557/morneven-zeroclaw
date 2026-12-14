@@ -1,0 +1,19 @@
+[Unit]
+Description=Expire saved conversations in the dedicated Morneven Antigravity profile
+After=morneven-agent.service
+ConditionPathIsDirectory=/run/morneven-agent
+
+[Service]
+Type=oneshot
+User=morneven-agy
+Group=morneven-agent
+WorkingDirectory=/opt/morneven-agent/workspace
+Environment=HOME=/var/lib/morneven-agy
+ExecStart=/usr/bin/flock -n -E 75 /run/morneven-agent/agy.lock /var/lib/morneven-agy/.local/bin/agy conversations clean --keep-recent 8 --yes
+SuccessExitStatus=75
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/morneven-agy /run/morneven-agent
+StandardOutput=null
+LogNamespace=morneven-agent

@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "morneven": {
+      "command": "/usr/bin/python3",
+      "args": ["/opt/morneven-agent/runner.py", "mcp"],
+      "enabledTools": ["content"]
+    }
+  }
+}

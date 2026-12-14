@@ -1,0 +1,11 @@
+{
+  "agentMode": "",
+  "toolPermission": "request-review",
+  "allowNonWorkspaceAccess": false,
+  "historySize": 0,
+  "permissions": {
+    "allow": ["mcp(morneven/content)"],
+    "deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"],
+    "ask": []
+  }
+}

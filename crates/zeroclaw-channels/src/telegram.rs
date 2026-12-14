@@ -2443,7 +2443,12 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             .and_then(|from| from.get("id"))
             .and_then(serde_json::Value::as_i64)
             .map(|id| id.to_string());
-        let sender_identity = if username == "unknown" {
+        let use_platform_id = zeroclaw_infra::morneven_agent::enabled()
+            && message
+                .pointer("/chat/type")
+                .and_then(serde_json::Value::as_str)
+                == Some("private");
+        let sender_identity = if username == "unknown" || use_platform_id {
             sender_id.clone().unwrap_or_else(|| "unknown".to_string())
         } else {
             username.clone()

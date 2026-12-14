@@ -1,0 +1,36 @@
+[Unit]
+Description=Morneven personal agent runner
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=morneven-agy
+Group=morneven-agent
+RuntimeDirectory=morneven-agent
+RuntimeDirectoryMode=0750
+UMask=0077
+WorkingDirectory=/opt/morneven-agent
+Environment=HOME=/var/lib/morneven-agy
+Environment=MORNEVEN_AGENT_SOCKET=/run/morneven-agent/runner.sock
+EnvironmentFile=/etc/morneven-agent/runner.env
+LoadCredential=MORNEVEN_BOT_TOKEN:/etc/morneven-agent/bot-token
+LoadCredential=MORNEVEN_MEMBER_API_KEY:/etc/morneven-agent/member-api-key
+ExecStart=/usr/bin/python3 /opt/morneven-agent/runner.py
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/morneven-agy /run/morneven-agent
+MemoryHigh=768M
+MemoryMax=1280M
+TasksMax=64
+LimitFSIZE=256M
+LogRateLimitIntervalSec=30s
+LogRateLimitBurst=30
+LogNamespace=morneven-agent
+
+[Install]
+WantedBy=multi-user.target

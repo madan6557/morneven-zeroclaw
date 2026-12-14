@@ -471,6 +471,14 @@ async fn run_agent_job(
     let name = job.name.clone().unwrap_or_else(|| "cron-job".to_string());
     let prompt = job.prompt.clone().unwrap_or_default();
 
+    if zeroclaw_infra::morneven_agent::enabled() && job.source == "declarative" {
+        let request = ::serde_json::json!({ "kind": "cron", "text": prompt });
+        return match zeroclaw_infra::morneven_agent::request(request, 180).await {
+            Ok(response) => (true, response),
+            Err(error) => (false, format!("local agent run failed: {error}")),
+        };
+    }
+
     // Recall relevant memories so cron jobs have context awareness.
     // Skipped when `job.uses_memory` is false (e.g. stateless digest jobs).
     // Exclude `Conversation` memories to prevent chat context from

@@ -1,0 +1,9 @@
+[Unit]
+Description=Keep the dedicated Morneven Antigravity profile small
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=30min
+
+[Install]
+WantedBy=timers.target

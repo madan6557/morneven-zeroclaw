@@ -3816,6 +3816,36 @@ async fn process_channel_message_body(
         }
     }
 
+    if msg.channel == "telegram" && zeroclaw_infra::morneven_agent::enabled() {
+        if let Some(channel) = target_channel.as_ref() {
+            // Telegram private chats use the authenticated, positive sender id as
+            // the reply target. In groups accept an explicit address to this bot.
+            let private = msg.reply_target.split(':').next() == Some(msg.sender.as_str())
+                && msg.sender.parse::<u64>().is_ok_and(|id| id > 0);
+            let addressed = channel.self_addressed_mention().is_some_and(|mention| {
+                msg.content
+                    .split(|c: char| !c.is_ascii_alphanumeric() && c != '@' && c != '_')
+                    .any(|word| word.eq_ignore_ascii_case(&mention))
+            });
+            if private || addressed {
+                let request = ::serde_json::json!({
+                    "kind": "telegram",
+                    "text": msg.content.as_str(),
+                    "sender": msg.sender.as_str(),
+                    "private": private,
+                    "session": conversation_history_key(&msg),
+                });
+                let response = zeroclaw_infra::morneven_agent::request(request, 90)
+                    .await
+                    .unwrap_or_else(|_| {
+                        "Aku belum bisa membalas sekarang. Coba lagi sebentar lagi.".to_owned()
+                    });
+                send_channel_command_feedback(channel, &msg, scrub_credentials(&response)).await;
+            }
+        }
+        return;
+    }
+
     if let Err(err) = maybe_apply_runtime_config_update(ctx.as_ref()).await {
         ::zeroclaw_log::record!(
             WARN,
