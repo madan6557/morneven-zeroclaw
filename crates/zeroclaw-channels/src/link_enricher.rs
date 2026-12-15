@@ -52,11 +52,18 @@ pub fn is_ssrf_target(url: &str) -> bool {
         None => return true, // unparseable URLs are rejected
     };
 
-    // Check hostname-based locals
+    // Check hostname-based locals and internal Docker/LAN/Tailscale names
     if host == "localhost"
+        || host == "local"
+        || host == "metadata"
+        || !host.contains('.')
         || host.ends_with(".localhost")
         || host.ends_with(".local")
-        || host == "local"
+        || host.ends_with(".localdomain")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+        || host.ends_with(".lan")
+        || host.ends_with(".ts.net")
     {
         return true;
     }
@@ -85,30 +92,41 @@ fn extract_host(url: &str) -> Option<String> {
     } else {
         authority.split(':').next().unwrap_or(authority)
     };
-    Some(host.to_lowercase())
+    Some(host.trim_end_matches('.').to_lowercase())
 }
 
 /// Check if an IP address falls within private/reserved ranges.
 fn is_private_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => {
+            let octets = v4.octets();
+            let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64; // 100.64.0.0/10 Tailscale / CGNAT
             v4.is_loopback()           // 127.0.0.0/8
                 || v4.is_private()     // 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
                 || v4.is_link_local()  // 169.254.0.0/16
                 || v4.is_unspecified() // 0.0.0.0
                 || v4.is_broadcast()   // 255.255.255.255
                 || v4.is_multicast() // 224.0.0.0/4
+                || is_cgnat
         }
         IpAddr::V6(v6) => {
+            let first_seg = v6.segments()[0];
+            let is_ula = (first_seg & 0xfe00) == 0xfc00; // fc00::/7
+            let is_link_local = (first_seg & 0xffc0) == 0xfe80; // fe80::/10
             v6.is_loopback()       // ::1
                 || v6.is_unspecified() // ::
                 || v6.is_multicast()
+                || is_ula
+                || is_link_local
                 // Check for IPv4-mapped IPv6 addresses
                 || v6.to_ipv4_mapped().is_some_and(|v4| {
+                    let octets = v4.octets();
+                    let is_cgnat = octets[0] == 100 && (octets[1] & 0xC0) == 64;
                     v4.is_loopback()
                         || v4.is_private()
                         || v4.is_link_local()
                         || v4.is_unspecified()
+                        || is_cgnat
                 })
         }
     }

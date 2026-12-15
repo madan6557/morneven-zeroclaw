@@ -25,6 +25,8 @@ FROM rust:1.94-slim@sha256:da9dab7a6b8dd428e71718402e97207bb3e54167d37b570861605
 
 WORKDIR /app
 ARG ZEROCLAW_CARGO_FEATURES=""
+ARG CARGO_BUILD_JOBS=2
+ENV CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS}
 
 # Install build dependencies
 RUN apt-get update && apt-get install -y \
@@ -157,7 +159,7 @@ ENV ZEROCLAW_gateway__host="[::]"
 ENV ZEROCLAW_gateway__port=8080
 
 WORKDIR /zeroclaw-data
-USER 0:0
+USER 65534:65534
 EXPOSE 8080
 HEALTHCHECK --interval=60s --timeout=10s --retries=3 --start-period=10s \
     CMD ["zeroclaw", "status", "--format=exit-code"]
@@ -190,7 +192,7 @@ ENV ZEROCLAW_gateway__port=8080
 # API_KEY must be provided at runtime!
 
 WORKDIR /zeroclaw-data
-USER 0:0
+USER 65534:65534
 EXPOSE 8080
 HEALTHCHECK --interval=60s --timeout=10s --retries=3 --start-period=10s \
     CMD ["zeroclaw", "status", "--format=exit-code"]

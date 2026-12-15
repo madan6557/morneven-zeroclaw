@@ -1,0 +1,58 @@
+services:
+  morneven-zeroclaw:
+    build:
+      context: .
+      dockerfile: Dockerfile
+      target: release
+      args:
+        CARGO_BUILD_JOBS: "2"
+    container_name: morneven-zeroclaw
+    restart: unless-stopped
+    user: "65534:65534"
+    read_only: true
+    tmpfs:
+      - /tmp:size=32m,noexec,nosuid
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    memswap_limit: 768m
+    cpus: "1.5"
+    pids_limit: 128
+    volumes:
+      - zeroclaw_data:/zeroclaw-data/data
+    environment:
+      ZEROCLAW_DATA_DIR: /zeroclaw-data/data
+      MORNEVEN_ZEROCLAW_ROOT: /zeroclaw-data/data/morneven
+      MORNEVEN_PRODUCTION_HARDENING: "true"
+      MORNEVEN_WEB_AUTH_ENABLED: "true"
+      MORNEVEN_WEB_SESSION_SECRET: ${MORNEVEN_WEB_SESSION_SECRET:?Set MORNEVEN_WEB_SESSION_SECRET (>=32 chars)}
+      MORNEVEN_WEB_SESSION_TTL_SECONDS: ${MORNEVEN_WEB_SESSION_TTL_SECONDS:-14400}
+      MORNEVEN_RELOAD_TOKEN: ${MORNEVEN_RELOAD_TOKEN:?Set MORNEVEN_RELOAD_TOKEN (>=16 chars matching backend ZEROCLAW_MORNEVEN_RELOAD_TOKEN)}
+      MORNEVEN_BACKEND_INTERNAL_URL: http://morneven-backend:8080
+      MORNEVEN_BOT_MANAGER_SYNC_TOKEN: ${MORNEVEN_BOT_MANAGER_SYNC_TOKEN:?Set MORNEVEN_BOT_MANAGER_SYNC_TOKEN (>=16 chars matching backend BOT_MANAGER_SYNC_TOKEN)}
+      ZEROCLAW_gateway__host: "[::]"
+      ZEROCLAW_gateway__port: "8080"
+      ZEROCLAW_gateway__allow_public_bind: "true"
+      ZEROCLAW_gateway__require_pairing: "true"
+    networks:
+      - morneven-bot-internal
+      - morneven-zeroclaw-egress
+    labels:
+      - "traefik.enable=false"
+    healthcheck:
+      test: ["CMD", "zeroclaw", "status", "--format=exit-code"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 15s
+
+volumes:
+  zeroclaw_data:
+
+networks:
+  morneven-bot-internal:
+    external: true
+  morneven-zeroclaw-egress:
+    external: true
