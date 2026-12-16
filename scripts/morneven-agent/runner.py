@@ -2,6 +2,8 @@
 """Local Antigravity runner and Morneven Bot Runtime v1 connector."""
 
 import contextlib
+import hashlib
+import http.server
 import json
 import logging
 import os
@@ -25,12 +27,35 @@ WORKSPACE = HERE / "workspace"
 SKILL = WORKSPACE / ".agents/skills/conversation-response/SKILL.md"
 CONTENT_GUIDE = SKILL.parent / "references/content.md"
 MODEL = "gemini-4-hydrogen-low"
+BRIDGE_MODELS = (
+    "gemini-4-hydrogen-low",
+    "gemini-4-hydrogen-medium",
+    "gemini-4-hydrogen-high",
+    "gemini-4-hydrogen-xhigh",
+    "gemini-4-neon-low",
+    "gemini-4-neon-medium",
+    "gemini-4-neon-high",
+    "gemini-4-neon-xhigh",
+    "gemini-4-carbon-low",
+    "gemini-4-carbon-medium",
+    "gemini-4-carbon-high",
+    "claude-sonnet-5-5-low",
+    "claude-sonnet-5-5-medium",
+    "claude-sonnet-5-5-high",
+    "claude-opus-5-5-low",
+    "claude-opus-5-5-medium",
+    "claude-opus-5-5-high",
+)
+CLI_EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh")
+MODEL_RE = re.compile(r"^[a-z0-9][a-z0-9._-]{1,63}$")
 MAX_WIRE = 65_536
 MAX_REPLY = 20_000
 HISTORY_TTL = 30 * 60
 CHAT_TIMEOUT = 90
 CRON_TIMEOUT = 180
 AGY_STATE_LIMIT = 1024 * 1024 * 1024
+WARM_BRIDGE_MAX_TURNS = 12
+WARM_BRIDGE_IDLE_TTL = 10 * 60
 
 
 class NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -40,7 +65,7 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 def request_json(url, method="GET", body=None, headers=None, timeout=10):
     request = urllib.request.Request(
-        url, method=method, headers={"Accept": "application/json", "Content-Type": "application/json", **(headers or {})},
+        url, method=method, headers={"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "MornevenAgentRunner/1.0", **(headers or {})},
         data=None if body is None else json.dumps(body).encode(),
     )
     with urllib.request.build_opener(NoRedirect()).open(request, timeout=timeout) as response:
@@ -92,8 +117,28 @@ def instructions(config):
             f"Description: {description}\nCharacter: {character.get('shortDesc', '')[:1500]}\nPersonality notes: {persona}")
 
 
-def invoke_agy(prompt, deadline, capability=None):
+def sanitize_agy_model(requested, effort=None):
+    value = str(requested or "").strip().lower()
+    if value.startswith("custom/"):
+        value = value[len("custom/"):]
+    effort_norm = str(effort or "").strip().lower()
+    if effort_norm == "minimal":
+        effort_norm = "low"
+    if effort_norm in CLI_EFFORT_SUFFIXES and value:
+        base = value
+        for suffix in CLI_EFFORT_SUFFIXES:
+            if base.endswith(f"-{suffix}"):
+                base = base[: -(len(suffix) + 1)]
+                break
+        candidate = f"{base}-{effort_norm}"
+        if candidate in BRIDGE_MODELS:
+            return candidate
+    return value if MODEL_RE.fullmatch(value) else MODEL
+
+
+def invoke_agy_with_usage(prompt, deadline, capability=None, model=None):
     executable = os.environ.get("MORNEVEN_AGY_BIN", str(Path.home() / ".local/bin/agy"))
+    selected_model = sanitize_agy_model(model)
     state = Path.home() / ".gemini"
     used_bytes = sum(path.stat().st_size for path in state.rglob("*") if not path.is_symlink() and path.is_file())
     if used_bytes > AGY_STATE_LIMIT:
@@ -106,7 +151,7 @@ def invoke_agy(prompt, deadline, capability=None):
         child_env.update(MORNEVEN_AGY_CAPABILITY=capability, MORNEVEN_AGENT_SOCKET=os.environ["MORNEVEN_AGENT_SOCKET"])
     runtime_directory = Path(os.environ["MORNEVEN_AGENT_SOCKET"]).parent
     args = ["/usr/bin/flock", "-n", str(runtime_directory / "agy.lock"), executable,
-            "--input-format", "stream-json", "--output-format", "stream-json", "--model", MODEL]
+            "--input-format", "stream-json", "--output-format", "stream-json", "--model", selected_model]
     with subprocess.Popen(args, cwd=WORKSPACE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                           stderr=subprocess.DEVNULL, env=child_env, start_new_session=True) as process:
         result = None
@@ -153,10 +198,174 @@ def invoke_agy(prompt, deadline, capability=None):
             text = (result.get("response") or "").strip()
             if not text:
                 raise ValueError("Antigravity returned an empty reply")
-            return text[:MAX_REPLY]
+            raw_usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            prompt_tokens = int(raw_usage.get("input_tokens") or 0)
+            completion_tokens = int(raw_usage.get("output_tokens") or 0)
+            total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+            return text[:MAX_REPLY], {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+            }
         finally:
             with contextlib.suppress(ProcessLookupError):
                 os.killpg(process.pid, signal.SIGKILL)
+
+
+def invoke_agy(prompt, deadline, capability=None):
+    text, _usage = invoke_agy_with_usage(prompt, deadline, capability=capability)
+    return text
+
+
+class WarmBridgeWorker:
+    """Keeps a warm agy stream-json process across turns for the same model and system prompt."""
+
+    def __init__(self):
+        self.process = None
+        self.model = None
+        self.system_hash = None
+        self.turns = 0
+        self.last_used = 0.0
+        self.pending = b""
+
+    def close(self):
+        proc = self.process
+        self.process = None
+        self.model = None
+        self.system_hash = None
+        self.turns = 0
+        self.pending = b""
+        if proc is not None:
+            with contextlib.suppress(OSError):
+                if proc.stdin and not proc.stdin.closed:
+                    proc.stdin.close()
+            with contextlib.suppress(ProcessLookupError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+            with contextlib.suppress(Exception):
+                proc.wait(timeout=2)
+
+    def close_if_idle(self):
+        if self.process is not None and (time.monotonic() - self.last_used) > WARM_BRIDGE_IDLE_TTL:
+            self.close()
+
+    def _is_reusable(self, model, system_hash):
+        if self.process is None or self.process.poll() is not None:
+            return False
+        if self.model != model or self.system_hash != system_hash:
+            return False
+        if self.turns >= WARM_BRIDGE_MAX_TURNS:
+            return False
+        if (time.monotonic() - self.last_used) > WARM_BRIDGE_IDLE_TTL:
+            return False
+        return True
+
+    def _spawn(self, model, system_hash):
+        self.close()
+        executable = os.environ.get("MORNEVEN_AGY_BIN", str(Path.home() / ".local/bin/agy"))
+        state = Path.home() / ".gemini"
+        used_bytes = sum(path.stat().st_size for path in state.rglob("*") if not path.is_symlink() and path.is_file())
+        if used_bytes > AGY_STATE_LIMIT:
+            logging.warning("Antigravity state has exceeded its 1 GiB budget")
+            raise OSError("Antigravity state budget exceeded")
+        child_env = {key: os.environ[key] for key in (
+            "HOME", "PATH", "LANG", "LC_ALL", "XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS", "SSL_CERT_FILE"
+        ) if key in os.environ}
+        runtime_directory = Path(os.environ["MORNEVEN_AGENT_SOCKET"]).parent
+        args = [
+            "/usr/bin/flock", "-w", "5", str(runtime_directory / "agy.lock"),
+            executable, "--input-format", "stream-json", "--output-format", "stream-json",
+            "--model", model, "--disable-slash-commands",
+        ]
+        proc = subprocess.Popen(
+            args, cwd=WORKSPACE, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, env=child_env, start_new_session=True,
+        )
+        os.set_blocking(proc.stdin.fileno(), False)
+        os.set_blocking(proc.stdout.fileno(), False)
+        self.process = proc
+        self.model = model
+        self.system_hash = system_hash
+        self.turns = 0
+        self.last_used = time.monotonic()
+        self.pending = b""
+
+    def send_turn(self, model, system_hash, first_turn_prompt, followup_prompt, deadline):
+        for attempt in range(2):
+            reused = self._is_reusable(model, system_hash)
+            if not reused:
+                self._spawn(model, system_hash)
+            try:
+                return self._run_turn(followup_prompt if reused else first_turn_prompt, deadline)
+            except (OSError, BrokenPipeError, ValueError) as err:
+                self.close()
+                if reused and attempt == 0 and (deadline - time.monotonic()) > 10:
+                    logging.info("Recycling warm agy worker after stale error (%s)", type(err).__name__)
+                    continue
+                raise
+
+    def _run_turn(self, prompt, deadline):
+        proc = self.process
+        wire = json.dumps({"event": "user", "message": {"content": prompt}}, ensure_ascii=False).encode("utf-8") + b"\n"
+        sent = 0
+        result = None
+        try:
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdin, selectors.EVENT_WRITE)
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while result is None:
+                    remaining = deadline - time.monotonic()
+                    events = selector.select(remaining) if remaining > 0 else []
+                    if not events:
+                        raise TimeoutError("Antigravity timed out")
+                    for key, mask in events:
+                        if mask == selectors.EVENT_WRITE:
+                            with contextlib.suppress(BlockingIOError):
+                                sent += os.write(key.fd, wire[sent:])
+                            if sent == len(wire):
+                                selector.unregister(proc.stdin)
+                            continue
+                        block = b""
+                        with contextlib.suppress(BlockingIOError):
+                            block = os.read(key.fd, 32_768)
+                        if block == b"":
+                            if proc.poll() is not None:
+                                raise ValueError("Antigravity warm worker exited")
+                            continue
+                        self.pending += block
+                        while b"\n" in self.pending:
+                            line, self.pending = self.pending.split(b"\n", 1)
+                            if not line.strip():
+                                continue
+                            record = json.loads(line)
+                            if record.get("event") == "result":
+                                result = record.get("result")
+                                break
+                        if len(self.pending) > 262_144:
+                            raise ValueError("Antigravity event too large")
+            if not result or result.get("status") != "SUCCESS":
+                details = str((result or {}).get("error", "")).lower()
+                reason = next((code for code in ("quota", "rate limit", "auth", "login", "model", "timeout") if code in details), "execution")
+                logging.warning("Antigravity warm turn failed (%s)", reason)
+                self.close()
+                raise ValueError("Antigravity turn failed")
+            text = (result.get("response") or "").strip()
+            if not text:
+                self.close()
+                raise ValueError("Antigravity returned an empty reply")
+            self.turns += 1
+            self.last_used = time.monotonic()
+            raw_usage = result.get("usage") if isinstance(result.get("usage"), dict) else {}
+            prompt_tokens = int(raw_usage.get("input_tokens") or 0)
+            completion_tokens = int(raw_usage.get("output_tokens") or 0)
+            total_tokens = int(raw_usage.get("total_tokens") or (prompt_tokens + completion_tokens))
+            return text[:MAX_REPLY], {
+                "prompt_tokens": prompt_tokens,
+                "completion_tokens": completion_tokens,
+                "total_tokens": total_tokens,
+            }
+        except Exception:
+            self.close()
+            raise
 
 
 def member_reply(style, history, text, timeout):
@@ -190,6 +399,7 @@ class Runner:
         self.config_read_at = 0
         self.capability = None
         self.content_job = None
+        self.warm_bridge = WarmBridgeWorker()
 
     def current_config(self):
         if time.monotonic() - self.config_read_at > 15:
@@ -240,6 +450,7 @@ class Runner:
 
         style = instructions(config)
         if owner:
+            self.warm_bridge.close()
             content_job = job if job and job["mode"] == "content" else None
             task = json.dumps({"history": history, "message": text}, ensure_ascii=False)
             mode = (CONTENT_GUIDE.read_text(encoding="utf-8")
@@ -306,6 +517,66 @@ class Runner:
                 time.sleep(10)
             time.sleep(3)
 
+    def cli_bridge_completion(self, model, messages, reasoning_effort=None):
+        deadline = time.monotonic() + (CHAT_TIMEOUT - 2)
+        if not self.admission.acquire(blocking=False):
+            raise TimeoutError("Agent queue is full")
+        try:
+            if not self.running.acquire(timeout=max(0, deadline - time.monotonic())):
+                raise TimeoutError("Agent queue wait expired")
+            try:
+                system_parts = []
+                transcript = []
+                for msg in (messages or [])[-24:]:
+                    if not isinstance(msg, dict):
+                        continue
+                    role = str(msg.get("role") or "user").strip().lower()
+                    content = msg.get("content")
+                    if isinstance(content, list):
+                        text = "\n".join(
+                            str(part.get("text") or "")
+                            for part in content
+                            if isinstance(part, dict) and part.get("type") in ("text", "input_text", "output_text")
+                        ).strip()
+                    else:
+                        text = str(content or "").strip()
+                    if not text:
+                        continue
+                    if role in ("system", "developer"):
+                        system_parts.append(text[:160_000])
+                    else:
+                        transcript.append({"role": role, "content": text[:12_000]})
+                system_block = "\n\n".join(system_parts)[:200_000]
+                system_hash = hashlib.sha256(system_block.encode("utf-8")).hexdigest()
+                payload = json.dumps({"messages": transcript}, ensure_ascii=False)
+                delivery_rules = (
+                    "Delivery rules for this reply:\n"
+                    "- Follow the system instructions and workspace personality files above strictly (MORNEVEN_POLICY.md, MORNEVEN_PERSONA.md, SOUL.md, AGENTS.md, USER.md, MEMORY.md, LORE.md).\n"
+                    "- Reply like a natural person in an ordinary chat conversation, fully in character. Match the character's natural talkativeness (concise if reserved/aloof, naturally lively if chatty), never stiff or over-chatty.\n"
+                    "- Avoid AI-assistant slop: no sycophantic openers ('Tentu!', 'Pertanyaan yang bagus!'), no robotic closings ('Ada lagi yang bisa saya bantu?', 'Semoga membantu!'), no unrequested markdown headings or bullet-point walls in casual chat, no meta-commentary about prompts/tools/files, and no reasoning traces.\n"
+                    "- Output ONLY the final user-facing chat message."
+                )
+                first_turn_prompt = (
+                    f"{system_block}\n\n{delivery_rules}\nConversation JSON follows:\n{payload}"
+                ).strip()
+                followup_prompt = (
+                    "Follow the active system prompt, workspace personality files, and delivery rules established in the first turn of this session. "
+                    "Output ONLY the final user-facing chat message.\n"
+                    f"Conversation JSON follows:\n{payload}"
+                ).strip()
+                resolved_model = sanitize_agy_model(model, reasoning_effort)
+                return self.warm_bridge.send_turn(
+                    resolved_model,
+                    system_hash,
+                    first_turn_prompt,
+                    followup_prompt,
+                    deadline,
+                )
+            finally:
+                self.running.release()
+        finally:
+            self.admission.release()
+
     def heartbeat(self):
         while True:
             time.sleep(15)
@@ -314,6 +585,11 @@ class Runner:
                     morneven("heartbeat", "POST")
                 except (OSError, KeyError, ValueError) as error:
                     logging.warning("Bot heartbeat failed (%s)", type(error).__name__)
+            elif self.running.acquire(blocking=False):
+                try:
+                    self.warm_bridge.close_if_idle()
+                finally:
+                    self.running.release()
 
 
 class RequestHandler(socketserver.BaseRequestHandler):
@@ -372,19 +648,141 @@ def mcp():
         print(json.dumps({"jsonrpc": "2.0", "id": request["id"], "result": result}), flush=True)
 
 
+def start_cli_bridge_server(runner):
+    bind = os.environ.get("MORNEVEN_CLI_BRIDGE_BIND", "").strip()
+    token = credential("MORNEVEN_CLI_BRIDGE_TOKEN")
+    if not bind or not token:
+        return None
+    host, _, port_str = bind.rpartition(":")
+    if not host or not port_str.isdigit():
+        logging.warning("Invalid MORNEVEN_CLI_BRIDGE_BIND: %s", bind)
+        return None
+    port = int(port_str)
+
+    class CliBridgeHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format, *args):
+            return
+
+        def _send_json(self, status, payload):
+            raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _authorized(self):
+            auth_header = (self.headers.get("Authorization") or "").strip()
+            if auth_header.lower().startswith("bearer "):
+                supplied = auth_header[7:].strip()
+            else:
+                supplied = (self.headers.get("x-api-key") or "").strip()
+            return bool(supplied) and secrets.compare_digest(supplied, token)
+
+        def do_GET(self):
+            if not self._authorized():
+                self._send_json(401, {"error": {"message": "Unauthorized", "type": "authentication_error"}})
+                return
+            path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+            if path in ("/v1/models", "/models"):
+                now = int(time.time())
+                self._send_json(200, {
+                    "object": "list",
+                    "data": [{"id": m, "object": "model", "created": now, "owned_by": "morneven-cli"} for m in BRIDGE_MODELS],
+                })
+                return
+            if path in ("/health", "/v1/health"):
+                self._send_json(200, {"ok": True, "provider": "custom"})
+                return
+            self._send_json(404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
+
+        def do_POST(self):
+            if not self._authorized():
+                self._send_json(401, {"error": {"message": "Unauthorized", "type": "authentication_error"}})
+                return
+            path = urllib.parse.urlsplit(self.path).path.rstrip("/")
+            if path not in ("/v1/chat/completions", "/chat/completions"):
+                self._send_json(404, {"error": {"message": "Not found", "type": "invalid_request_error"}})
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length <= 0 or length > 524_288:
+                    self._send_json(413, {"error": {"message": "Invalid body size", "type": "invalid_request_error"}})
+                    return
+                body = json.loads(self.rfile.read(length).decode("utf-8"))
+                reasoning_obj = body.get("reasoning") if isinstance(body.get("reasoning"), dict) else {}
+                reasoning_effort = body.get("reasoning_effort") or reasoning_obj.get("effort")
+                req_model = sanitize_agy_model(body.get("model"), reasoning_effort)
+                messages = body.get("messages")
+                if not isinstance(messages, list) or not messages:
+                    self._send_json(400, {"error": {"message": "messages array is required", "type": "invalid_request_error"}})
+                    return
+                reply, usage = runner.cli_bridge_completion(req_model, messages, reasoning_effort)
+                completion_id = f"chatcmpl-{secrets.token_hex(12)}"
+                created = int(time.time())
+                if body.get("stream") is True:
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+                    self.send_header("Cache-Control", "no-cache")
+                    self.end_headers()
+                    chunk1 = {
+                        "id": completion_id, "object": "chat.completion.chunk", "created": created, "model": req_model,
+                        "choices": [{"index": 0, "delta": {"role": "assistant", "content": reply}, "finish_reason": None}],
+                    }
+                    chunk2 = {
+                        "id": completion_id, "object": "chat.completion.chunk", "created": created, "model": req_model,
+                        "choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}],
+                        "usage": usage,
+                    }
+                    self.wfile.write(f"data: {json.dumps(chunk1, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(f"data: {json.dumps(chunk2, ensure_ascii=False)}\n\n".encode("utf-8"))
+                    self.wfile.write(b"data: [DONE]\n\n")
+                    self.wfile.flush()
+                    return
+                self._send_json(200, {
+                    "id": completion_id,
+                    "object": "chat.completion",
+                    "created": created,
+                    "model": req_model,
+                    "choices": [{
+                        "index": 0,
+                        "message": {"role": "assistant", "content": reply},
+                        "finish_reason": "stop",
+                    }],
+                    "usage": usage,
+                })
+            except TimeoutError as err:
+                self._send_json(503, {"error": {"message": str(err), "type": "server_error"}})
+            except Exception as err:
+                logging.warning("CLI bridge request failed (%s)", type(err).__name__)
+                self._send_json(502, {"error": {"message": "Antigravity CLI bridge error", "type": "server_error"}})
+
+    http_server = http.server.ThreadingHTTPServer((host, port), CliBridgeHandler)
+    http_server.daemon_threads = True
+    threading.Thread(target=http_server.serve_forever, daemon=True).start()
+    logging.info("Antigravity CLI OpenAI-compatible bridge listening on %s:%d", host, port)
+    return http_server
+
+
 def serve():
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
     runner = Runner()
     path = Path(os.environ["MORNEVEN_AGENT_SOCKET"])
     if path.is_socket():
         path.unlink()
-    with socketserver.ThreadingUnixStreamServer(str(path), RequestHandler) as server:
-        server.daemon_threads = True
-        path.chmod(0o660)
-        server.runner = runner
-        threading.Thread(target=runner.poll, daemon=True).start()
-        threading.Thread(target=runner.heartbeat, daemon=True).start()
-        server.serve_forever()
+    bridge = start_cli_bridge_server(runner)
+    try:
+        with socketserver.ThreadingUnixStreamServer(str(path), RequestHandler) as server:
+            server.daemon_threads = True
+            path.chmod(0o660)
+            server.runner = runner
+            threading.Thread(target=runner.poll, daemon=True).start()
+            threading.Thread(target=runner.heartbeat, daemon=True).start()
+            server.serve_forever()
+    finally:
+        runner.warm_bridge.close()
+        if bridge:
+            bridge.shutdown()
 
 
 if __name__ == "__main__":

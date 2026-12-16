@@ -1,0 +1,81 @@
+name: ZeroClaw CI and deployment artifact
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: zeroclaw-deploy-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@v3
+      - name: Build release runtime image
+        run: |
+          docker buildx build \
+            --load \
+            --platform linux/amd64 \
+            --file Dockerfile \
+            --target release \
+            --build-arg CARGO_BUILD_JOBS=4 \
+            --label "com.morneven.app=zeroclaw" \
+            --label "com.morneven.git-commit=$GITHUB_SHA" \
+            --tag "morneven/zeroclaw:git-$GITHUB_SHA" \
+            --cache-from type=gha,scope=morneven-zeroclaw \
+            --cache-to type=gha,mode=max,scope=morneven-zeroclaw \
+            .
+      - name: Smoke test runtime binary
+        run: |
+          docker run --rm --entrypoint /usr/local/bin/zeroclaw "morneven/zeroclaw:git-$GITHUB_SHA" --version
+      - name: Export runtime image
+        if: github.event_name == 'push'
+        run: |
+          docker save "morneven/zeroclaw:git-$GITHUB_SHA" | gzip -1 > "$RUNNER_TEMP/morneven-zeroclaw-linux-amd64.tar.gz"
+          (cd "$RUNNER_TEMP" && sha256sum morneven-zeroclaw-linux-amd64.tar.gz > SHA256SUMS)
+      - name: Upload deployment artifact
+        if: github.event_name == 'push'
+        uses: actions/upload-artifact@v4
+        with:
+          name: zeroclaw-deployment
+          path: |
+            ${{ runner.temp }}/morneven-zeroclaw-linux-amd64.tar.gz
+            ${{ runner.temp }}/SHA256SUMS
+          if-no-files-found: error
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: zeroclaw-deployment
+      - name: Publish artifacts for the commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          tag="deploy-$GITHUB_SHA"
+          if gh release view "$tag" >/dev/null 2>&1; then
+            gh release upload "$tag" --clobber morneven-zeroclaw-linux-amd64.tar.gz SHA256SUMS
+          else
+            gh release create "$tag" --target "$GITHUB_SHA" --latest=false \
+              --title "Morneven ZeroClaw ${GITHUB_SHA:0:12}" \
+              --notes "Tested deployment artifact for commit $GITHUB_SHA." \
+              morneven-zeroclaw-linux-amd64.tar.gz SHA256SUMS
+          fi

@@ -21,7 +21,7 @@ services:
     cpus: "1.5"
     pids_limit: 128
     volumes:
-      - zeroclaw_data:/zeroclaw-data/data
+      - zeroclaw_data:/zeroclaw-data
     environment:
       ZEROCLAW_DATA_DIR: /zeroclaw-data/data
       MORNEVEN_ZEROCLAW_ROOT: /zeroclaw-data/data/morneven

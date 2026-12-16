@@ -1853,6 +1853,21 @@ impl TelegramChannel {
             return;
         }
 
+        let is_group = Self::is_group_message(message);
+        if self.mention_only && is_group {
+            let mentioned_or_reply = self
+                .bot_username
+                .lock()
+                .as_deref()
+                .is_some_and(|bot_username| {
+                    Self::contains_bot_mention(text, bot_username)
+                        || Self::is_reply_to_bot(message, bot_username)
+                });
+            if !mentioned_or_reply {
+                return;
+            }
+        }
+
         if let Some(code) = Self::extract_bind_code(text) {
             if let Some(pairing) = self.pairing.as_ref() {
                 match pairing.try_pair(code, &chat_id).await {
@@ -1950,6 +1965,10 @@ Allowlist Telegram username (without '@') or numeric user ID.",
                 sender_id_str.as_deref().unwrap_or("unknown")
             )
         );
+
+        if is_group || !self.pairing_code_active() {
+            return;
+        }
 
         let suggested_identity = normalized_sender_id
             .clone()
@@ -8020,5 +8039,50 @@ mod tests {
     fn non_approval_callback_data_is_ignored() {
         let cb_data = "some_other_action:data";
         assert!(cb_data.strip_prefix("approval:").is_none());
+    }
+
+    #[tokio::test]
+    async fn unauthorized_messages_stay_silent_in_groups_or_with_active_allowlist() {
+        use wiremock::matchers::{method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let mock_server = MockServer::start().await;
+        Mock::given(method("POST"))
+            .and(path_regex(r"/bot[^/]+/sendMessage$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+            .expect(0)
+            .mount(&mock_server)
+            .await;
+
+        let ch = TelegramChannel::new(
+            "fake-token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["6606508025".into()]),
+            true,
+        )
+        .with_api_base(mock_server.uri());
+        *ch.bot_username.lock() = Some("sora_bot".into());
+
+        // Unmentioned group message from non-allowed user must be ignored silently.
+        let unmentioned_group = serde_json::json!({
+            "message": {
+                "message_id": 1,
+                "from": { "id": 1076201790_i64, "username": "other_user" },
+                "chat": { "id": -10012345_i64, "type": "supergroup" },
+                "text": "halo semuanya"
+            }
+        });
+        ch.handle_unauthorized_message(&unmentioned_group).await;
+
+        // Private DM from non-allowed user when allowlist is configured must also stay silent.
+        let unauthorized_dm = serde_json::json!({
+            "message": {
+                "message_id": 2,
+                "from": { "id": 1076201790_i64, "username": "other_user" },
+                "chat": { "id": 1076201790_i64, "type": "private" },
+                "text": "halo sora"
+            }
+        });
+        ch.handle_unauthorized_message(&unauthorized_dm).await;
     }
 }
