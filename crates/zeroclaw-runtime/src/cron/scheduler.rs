@@ -180,6 +180,7 @@ pub async fn run(config: Config, event_tx: EventBroadcast) -> Result<()> {
     //    without the `max_tasks` limit so every missed job fires once.
     //    Controlled by `[scheduler] catch_up_on_startup` (default: true).
     if config.scheduler.catch_up_on_startup {
+        let _activity = zeroclaw_infra::serverless::wait_activity().await;
         catch_up_overdue_jobs(&config, &event_tx).await;
     } else {
         ::zeroclaw_log::record!(
@@ -194,6 +195,7 @@ pub async fn run(config: Config, event_tx: EventBroadcast) -> Result<()> {
         // Keep scheduler liveness fresh even when there are no due jobs.
         crate::health::mark_component_ok(SCHEDULER_COMPONENT);
 
+        let Some(_activity) = zeroclaw_infra::serverless::begin() else { continue; };
         let jobs = match due_jobs(&config, Utc::now()) {
             Ok(jobs) => jobs,
             Err(e) => {

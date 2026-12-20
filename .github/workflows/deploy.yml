@@ -2,7 +2,7 @@ name: ZeroClaw CI and deployment artifact
 
 on:
   push:
-    branches: [main]
+    branches: [main, serverless-staging]
   pull_request:
     branches: [main]
 

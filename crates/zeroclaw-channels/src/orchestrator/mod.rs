@@ -5341,6 +5341,7 @@ async fn run_message_dispatch_loop(
     let task_sequence = Arc::new(AtomicU64::new(1));
 
     while let Some(msg) = rx.recv().await {
+        let activity = zeroclaw_infra::serverless::take(&msg);
         let Some(ctx) = router.resolve(&msg) else {
             ::zeroclaw_log::record!(WARN, ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note).with_outcome(::zeroclaw_log::EventOutcome::Unknown).with_attrs(::serde_json::json!({"channel_alias": msg.channel_alias, "sender": msg.sender})), "dropping inbound message: no agent owns this channel");
             continue;
@@ -5365,6 +5366,7 @@ async fn run_message_dispatch_loop(
                 let reply_target = msg.reply_target.clone();
                 let thread_ts = msg.thread_ts.clone();
                 zeroclaw_spawn::spawn!(async move {
+                    let _activity = activity;
                     let _ = channel
                         .send(&SendMessage::new(reply, &reply_target).in_thread(thread_ts))
                         .await;
@@ -5395,6 +5397,7 @@ async fn run_message_dispatch_loop(
                     let debounce_task_seq = Arc::clone(&task_sequence);
                     let mut debounce_msg = msg;
                     workers.spawn(async move {
+                        let _activity = activity;
                         let combined = match rx.await {
                             Ok(combined) => combined,
                             Err(_) => {
@@ -5440,6 +5443,7 @@ async fn run_message_dispatch_loop(
         let in_flight = Arc::clone(&in_flight_by_sender);
         let task_sequence = Arc::clone(&task_sequence);
         workers.spawn(async move {
+            let _activity = activity;
             dispatch_worker(worker_ctx, msg, in_flight, task_sequence, permit).await;
         });
 

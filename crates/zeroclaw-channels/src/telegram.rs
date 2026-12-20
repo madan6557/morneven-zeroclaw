@@ -3991,6 +3991,9 @@ impl Channel for TelegramChannel {
             "channel listening for messages..."
         );
 
+        let managed_wake = zeroclaw_infra::serverless::enabled();
+        let startup_activity = zeroclaw_infra::serverless::wait_activity().await;
+
         // Startup probe: claim the getUpdates slot before entering the long-poll loop.
         // A previous daemon's 30-second poll may still be active on Telegram's server.
         // We retry with timeout=0 until we receive a successful (non-409) response,
@@ -4036,7 +4039,7 @@ impl Channel for TelegramChannel {
                                 .unwrap_or(false);
                             if ok {
                                 // Slot claimed — advance offset past any queued updates.
-                                if let Some(results) =
+                                if !managed_wake && let Some(results) =
                                     data.get("result").and_then(serde_json::Value::as_array)
                                 {
                                     for update in results {
@@ -4085,8 +4088,12 @@ impl Channel for TelegramChannel {
         );
 
         self.register_bot_commands().await;
+        zeroclaw_infra::serverless::mark_ready();
+        drop(startup_activity);
 
         loop {
+            let activity = zeroclaw_infra::serverless::wait_activity().await;
+            let previous_offset = offset;
             if self.mention_only {
                 let missing_username = self.bot_username.lock().is_none();
                 if missing_username {
@@ -4305,9 +4312,25 @@ Ensure only one `zeroclaw` process is using this bot token."
                         .send()
                         .await;
 
-                    if tx.send(msg).await.is_err() {
+                    zeroclaw_infra::serverless::enqueue(&msg, activity.clone());
+                    if let Err(error) = tx.send(msg).await {
+                        zeroclaw_infra::serverless::take(&error.0);
                         return Ok(());
                     }
+                }
+            }
+            // Confirm only the batch already handed to the dispatcher. Updates
+            // returned by this confirmation request remain unconfirmed and
+            // will be fetched by the next normal poll or the wake sentinel.
+            if managed_wake && offset > previous_offset {
+                loop {
+                    let body = serde_json::json!({"offset": offset, "timeout": 0, "limit": 1, "allowed_updates": ["message", "callback_query"]});
+                    let confirmed = match self.http_client().post(self.api_url("getUpdates")).json(&body).send().await {
+                        Ok(response) => response.json::<serde_json::Value>().await.ok().and_then(|data| data.get("ok").and_then(serde_json::Value::as_bool)).unwrap_or(false),
+                        Err(_) => false,
+                    };
+                    if confirmed { break; }
+                    tokio::time::sleep(Duration::from_secs(5)).await;
                 }
             }
         }

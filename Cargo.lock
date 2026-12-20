@@ -13151,6 +13151,7 @@ version = "0.8.0-beta-2"
 dependencies = [
  "anyhow",
  "chrono",
+ "libc",
  "parking_lot",
  "portable-atomic",
  "rusqlite",

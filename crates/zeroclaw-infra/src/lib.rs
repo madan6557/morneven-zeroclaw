@@ -5,6 +5,7 @@
 pub mod acp_session_store;
 pub mod debounce;
 pub mod morneven_agent;
+pub mod serverless;
 pub mod session_backend;
 pub mod session_queue;
 pub mod session_sqlite;
