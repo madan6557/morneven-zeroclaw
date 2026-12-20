@@ -1,0 +1,28 @@
+name: Serverless Telegram staging test
+on:
+  push:
+    branches: [serverless-staging]
+permissions:
+  contents: read
+concurrency:
+  group: zeroclaw-serverless-test
+  cancel-in-progress: true
+jobs:
+  telegram:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@631a55b12751854ce901bb631d5902ceb48146f7
+        with:
+          toolchain: 1.94.0
+      - name: Verify queued updates and dispatch lease with mock Telegram
+        shell: bash
+        run: |
+          set -euo pipefail
+          export MORNEVEN_WAKE_DIR="$RUNNER_TEMP/morneven-wake"
+          mkdir -m 700 "$MORNEVEN_WAKE_DIR"
+          touch "$MORNEVEN_WAKE_DIR/activity.lock"
+          CARGO_BUILD_JOBS=2 cargo test --locked -p zeroclaw-channels --no-default-features --features channel-telegram managed_telegram_wake_preserves_queued_update -- --ignored --nocapture

@@ -7714,6 +7714,49 @@ mod tests {
         assert_eq!(content, "[Forwarded from @bob] [IMAGE:/tmp/photo.jpg]");
     }
 
+    // Run in a dedicated process with MORNEVEN_WAKE_DIR configured by the
+    // staging workflow. This avoids changing process environment in parallel tests.
+    #[cfg(unix)]
+    #[tokio::test]
+    #[ignore = "requires isolated host wake directory"]
+    async fn managed_telegram_wake_preserves_queued_update() {
+        use wiremock::matchers::{body_json, method, path_regex};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+        let directory = PathBuf::from(std::env::var("MORNEVEN_WAKE_DIR").expect("wake directory"));
+        let server = MockServer::start().await;
+        let update = serde_json::json!({"update_id":42,"message":{"message_id":13,"from":{"id":1,"is_bot":false,"first_name":"Stage"},"chat":{"id":1,"type":"private"},"date":1700000000,"text":"queued while asleep"}});
+        let allowed = serde_json::json!(["message", "callback_query"]);
+        for timeout in [0, 30] {
+            Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getUpdates$")).and(body_json(serde_json::json!({"offset":0,"timeout":timeout,"allowed_updates":allowed})))
+                .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":[update.clone()]}))).expect(1).mount(&server).await;
+        }
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/getUpdates$")).and(body_json(serde_json::json!({"offset":43,"timeout":0,"limit":1,"allowed_updates":allowed})))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":[]}))).expect(1).mount(&server).await;
+        Mock::given(method("POST")).and(path_regex(r"/bot[^/]+/(setMyCommands|sendChatAction|setMessageReaction)$"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({"ok":true,"result":true}))).mount(&server).await;
+        let channel = TelegramChannel::new("fake-token".into(), "wake-fixture", Arc::new(|| vec!["*".into()]), false).with_api_base(server.uri());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let listener = tokio::spawn(async move { channel.listen(tx).await });
+        let message = tokio::time::timeout(Duration::from_secs(10),rx.recv()).await.expect("queued update was dropped").expect("listener stopped");
+        assert!(message.content.contains("queued while asleep"));
+        let activity = zeroclaw_infra::serverless::take(&message).expect("dispatch lease missing");
+        let file = std::fs::OpenOptions::new().read(true).write(true).open(directory.join("activity.lock")).unwrap();
+        assert!(file.try_lock().is_err(), "host could stop during dispatch");
+        std::fs::write(directory.join("pause"),b"pause").unwrap();
+        tokio::time::timeout(Duration::from_secs(10),async {
+            loop {
+                let confirmed=server.received_requests().await.unwrap().iter().any(|req|serde_json::from_slice::<serde_json::Value>(&req.body).ok().and_then(|v|v.get("offset").and_then(serde_json::Value::as_i64))==Some(43));
+                if confirmed{break;}
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.expect("processed update was not confirmed");
+        drop(activity);
+        listener.abort();
+        let _=listener.await;
+        file.try_lock().expect("activity lease did not release");
+        assert!(directory.join("ready").is_file());
+    }
+
     #[tokio::test]
     async fn register_bot_commands_sends_correct_payload() {
         use wiremock::matchers::{body_json, method, path_regex};
