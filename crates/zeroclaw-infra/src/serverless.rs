@@ -17,6 +17,11 @@ fn directory() -> Option<PathBuf> {
 pub fn enabled() -> bool { directory().is_some() }
 // The readiness marker is written only after the Telegram listener has claimed
 // its polling slot. The host clears it before each cold start.
+pub fn note_activity() {
+    if let Some(path) = directory() {
+        let _ = std::fs::write(path.join("last-activity"), b"active\n");
+    }
+}
 pub fn mark_ready() {
     if let Some(path) = directory() {
         let _ = std::fs::write(path.join("ready"), b"ready\n");
