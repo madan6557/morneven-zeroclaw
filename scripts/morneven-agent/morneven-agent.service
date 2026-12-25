@@ -9,10 +9,13 @@ User=morneven-agy
 Group=morneven-agent
 RuntimeDirectory=morneven-agent
 RuntimeDirectoryMode=0750
+StateDirectory=morneven-media
+StateDirectoryMode=0700
 UMask=0077
 WorkingDirectory=/opt/morneven-agent
 Environment=HOME=/var/lib/morneven-agy
 Environment=MORNEVEN_AGENT_SOCKET=/run/morneven-agent/runner.sock
+Environment=MORNEVEN_MEDIA_DIR=/var/lib/morneven-media
 EnvironmentFile=/etc/morneven-agent/runner.env
 LoadCredential=MORNEVEN_BOT_TOKEN:/etc/morneven-agent/bot-token
 LoadCredential=MORNEVEN_MEMBER_API_KEY:/etc/morneven-agent/member-api-key

@@ -2,6 +2,7 @@
 //! Most LLM APIs follow the same `/v1/chat/completions` format.
 //! This module provides a single implementation that works for all of them.
 
+use crate::chat_files;
 use crate::multimodal;
 use crate::stream_guard::AbortOnDrop;
 use crate::traits::{
@@ -697,6 +698,13 @@ enum MessageContent {
 enum MessagePart {
     Text { text: String },
     ImageUrl { image_url: ImageUrlPart },
+    File { file: FilePart },
+}
+
+#[derive(Debug, Serialize)]
+struct FilePart {
+    filename: String,
+    file_data: String,
 }
 
 #[derive(Debug, Serialize)]
@@ -1746,7 +1754,10 @@ impl OpenAiCompatibleModelProvider {
         messages: &[ChatMessage],
     ) -> anyhow::Result<Vec<ChatMessage>> {
         let config = zeroclaw_config::schema::MultimodalConfig::default();
-        let prepared = multimodal::prepare_messages_for_provider(messages, &config).await?;
+        let mut prepared = multimodal::prepare_messages_for_provider(messages, &config).await?;
+        if chat_files::enabled() {
+            chat_files::attach(&mut prepared.messages).await;
+        }
         Ok(prepared.messages)
     }
 
@@ -1759,12 +1770,17 @@ impl OpenAiCompatibleModelProvider {
             return MessageContent::Text(content.to_string());
         }
 
-        let (cleaned_text, image_refs) = multimodal::parse_image_markers(content);
-        if image_refs.is_empty() {
+        let (text, files) = if chat_files::enabled() {
+            chat_files::take(content)
+        } else {
+            (content.to_string(), Vec::new())
+        };
+        let (cleaned_text, image_refs) = multimodal::parse_image_markers(&text);
+        if image_refs.is_empty() && files.is_empty() {
             return MessageContent::Text(content.to_string());
         }
 
-        let mut parts = Vec::with_capacity(image_refs.len() + 1);
+        let mut parts = Vec::with_capacity(image_refs.len() + files.len() + 1);
         let trimmed_text = cleaned_text.trim();
         if !trimmed_text.is_empty() {
             parts.push(MessagePart::Text {
@@ -1775,6 +1791,14 @@ impl OpenAiCompatibleModelProvider {
         for image_ref in image_refs {
             parts.push(MessagePart::ImageUrl {
                 image_url: ImageUrlPart { url: image_ref },
+            });
+        }
+        for file in files {
+            parts.push(MessagePart::File {
+                file: FilePart {
+                    filename: file.name,
+                    file_data: file.data_uri,
+                },
             });
         }
 
@@ -4187,6 +4211,23 @@ mod tests {
         assert_eq!(parts[0]["text"], "Describe this");
         assert_eq!(parts[1]["type"], "image_url");
         assert_eq!(parts[1]["image_url"]["url"], "data:image/png;base64,abcd");
+    }
+
+    #[test]
+    fn file_part_has_the_openai_shape() {
+        let part = MessagePart::File {
+            file: FilePart {
+                filename: "a.pdf".into(),
+                file_data: "data:application/octet-stream;base64,YQ==".into(),
+            },
+        };
+        assert_eq!(
+            serde_json::to_value(part).unwrap(),
+            serde_json::json!({"type": "file", "file": {
+                "filename": "a.pdf",
+                "file_data": "data:application/octet-stream;base64,YQ=="
+            }})
+        );
     }
 
     #[test]

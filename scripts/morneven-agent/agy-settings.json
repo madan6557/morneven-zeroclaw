@@ -4,8 +4,14 @@
   "allowNonWorkspaceAccess": false,
   "historySize": 0,
   "permissions": {
-    "allow": ["mcp(morneven/content)"],
-    "deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"],
+    "allow": ["mcp(morneven/content)", "read_file(/var/lib/morneven-media)"],
+    "deny": [
+      "command(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+      "read_file(/boot)", "read_file(/dev)", "read_file(/etc)", "read_file(/home)", "read_file(/media)", "read_file(/mnt)",
+      "read_file(/opt)", "read_file(/proc)", "read_file(/root)", "read_file(/run)", "read_file(/srv)", "read_file(/sys)",
+      "read_file(/tmp)", "read_file(/usr)", "read_file(/var/backups)", "read_file(/var/cache)", "read_file(/var/log)",
+      "read_file(/var/spool)", "read_file(/var/tmp)", "read_file(/var/lib/morneven-agy)"
+    ],
     "ask": []
   }
 }
