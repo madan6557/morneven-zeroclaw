@@ -8,6 +8,7 @@ on:
 
 permissions:
   contents: read
+  packages: write
 
 concurrency:
   group: zeroclaw-deploy-${{ github.ref }}
@@ -39,6 +40,26 @@ jobs:
       - name: Smoke test runtime binary
         run: |
           docker run --rm --entrypoint /usr/local/bin/zeroclaw "morneven/zeroclaw:git-$GITHUB_SHA" --version
+      - name: Login to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Push immutable image to GHCR
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          IMAGE="ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')"
+          SHORT_SHA="${GITHUB_SHA:0:12}"
+          docker tag "morneven/zeroclaw:git-$GITHUB_SHA" "${IMAGE}:latest"
+          docker tag "morneven/zeroclaw:git-$GITHUB_SHA" "${IMAGE}:sha-${SHORT_SHA}"
+          docker push "${IMAGE}:latest"
+          docker push "${IMAGE}:sha-${SHORT_SHA}"
+          DIGEST="$(docker inspect --format='{{index .RepoDigests 0}}' "${IMAGE}:sha-${SHORT_SHA}")"
+          echo "IMMUTABLE_IMAGE=${DIGEST}"
+          echo "### Published GHCR Image" >> "$GITHUB_STEP_SUMMARY"
+          echo "\`${DIGEST}\`" >> "$GITHUB_STEP_SUMMARY"
       - name: Export runtime image
         if: github.event_name == 'push'
         run: |
