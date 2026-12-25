@@ -1,11 +1,15 @@
 {
-  "agentMode": "",
+  "agentMode": "default",
   "toolPermission": "request-review",
   "allowNonWorkspaceAccess": false,
   "historySize": 0,
   "permissions": {
-    "allow": ["mcp(morneven/content)"],
-    "deny": ["command(*)", "read_file(*)", "write_file(*)", "read_url(*)", "execute_url(*)"],
+    "allow": ["mcp(morneven/content)", "read_file(/var/lib/morneven-agy/media)"],
+    "deny": [
+      "command(*)", "write_file(*)", "read_url(*)", "execute_url(*)",
+      "read_file(/etc)", "read_file(/home)", "read_file(/proc)", "read_file(/root)", "read_file(/run)", "read_file(/srv)", "read_file(/tmp)",
+      "read_file(/var/lib/morneven-agy/.gemini)", "read_file(/var/lib/morneven-agy/.local)"
+    ],
     "ask": []
   }
 }
