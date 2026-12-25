@@ -182,6 +182,8 @@ ENV ZEROCLAW_DATA_DIR=/zeroclaw-data/data
 ENV MORNEVEN_ZEROCLAW_ROOT=/zeroclaw-data/data/morneven
 ENV MORNEVEN_PRODUCTION_HARDENING=true
 ENV MORNEVEN_WEB_AUTH_ENABLED=true
+# The Antigravity bridge takes the contents of files that people send.
+ENV MORNEVEN_BRIDGE_FILES=1
 ENV HOME=/zeroclaw-data
 ENV ZEROCLAW_gateway__host="[::]"
 # Default provider and model are set in config.toml, not here,

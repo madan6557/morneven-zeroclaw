@@ -72,8 +72,14 @@ pub fn enabled() -> bool {
 
 async fn read(path: &str, budget: u64) -> Option<Vec<u8>> {
     let path = Path::new(path);
-    // A link or `..` would lead out of the folder that the pattern checked.
-    if tokio::fs::canonicalize(path).await.ok()?.as_path() != path {
+    // The workspace may be a link, but the received file and its folder may not.
+    let real = tokio::fs::canonicalize(path).await.ok()?;
+    if !path
+        .ancestors()
+        .take(3)
+        .map(Path::file_name)
+        .eq(real.ancestors().take(3).map(Path::file_name))
+    {
         return None;
     }
     let metadata = tokio::fs::metadata(path).await.ok()?;
@@ -166,6 +172,11 @@ mod tests {
     async fn a_received_file_travels_without_its_path() {
         let (_dir, workspace) = workspace();
         let path = received(&workspace, "my clip.mp4", b"video");
+        // Reached through a link to the workspace, as with an active personality.
+        let active = workspace.join("active");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&workspace, &active).unwrap();
+        let path = active.join(path.strip_prefix(&workspace).unwrap());
         let mut messages = [user(format!(
             "[Document: my clip.mp4] {}\n\nWhat happens here?",
             path.display()

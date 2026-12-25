@@ -16,7 +16,7 @@ This service runs Antigravity for the bot owner's private Telegram and Morneven 
 
 With `MORNEVEN_MEDIA_DIR` set, the bridge also takes `image_url` and `file` parts. Each request gets its own folder below that directory, and Antigravity opens the files there with its viewing tool. The folder goes when the request ends. The copies that Antigravity keeps of opened files go when its worker closes: after 12 turns, 10 idle minutes, or a change of bot. Without the variable the bridge carries text only.
 
-- ZeroClaw sends documents and videos only with `MORNEVEN_BRIDGE_FILES=1`, because many other servers refuse `file` parts.
+- ZeroClaw sends documents and videos only with `MORNEVEN_BRIDGE_FILES=1`, which its release image sets, because many other servers refuse `file` parts.
 - Antigravity may read `/var/lib/morneven-media` and nothing else. Run `check_media.py` as the service account, with the service stopped, after each change to `agy-settings.json` and each Antigravity update. Every line must say `PASS`.
 - Do not switch to `agy acp`. In that mode [files outside the workspace are read without asking](https://github.com/google-antigravity/antigravity-cli/issues/2459).
 
