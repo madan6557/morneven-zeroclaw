@@ -5,11 +5,12 @@ import json
 import os
 from pathlib import Path
 import socket
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from runner import BRIDGE_TEXT_BODY, Runner, instructions, start_cli_bridge_server
+from runner import BRIDGE_TEXT_BODY, Runner, WarmBridgeWorker, instructions, start_cli_bridge_server
 
 
 class DispatchTests(unittest.TestCase):
@@ -93,11 +94,12 @@ class BridgeMediaTests(unittest.TestCase):
         self.complete(
             {"type": "text", "text": "Look"},
             {"type": "image_url", "image_url": {"url": data_uri("image/png", b"image")}},
-            {"type": "file", "file": {"filename": "../../etc/report.pdf", "file_data": data_uri("application/pdf", b"document")}},
-            {"type": "file", "file": {"filename": "clip.mp4", "file_data": data_uri("video/mp4", b"video")}},
+            {"type": "file", "file": {"filename": "../../etc/report.pdf", "file_data": data_uri("application/octet-stream", b"document")}},
+            {"type": "file", "file": {"filename": "clip.MP4", "file_data": data_uri("application/octet-stream", b"video")}},
+            {"type": "file", "file": {"filename": "notes.py", "file_data": data_uri("application/octet-stream", b"print()")}},
         )
-        self.assertEqual([entry["data"] for entry in self.files], [b"image", b"document", b"video"])
-        self.assertEqual([Path(entry["path"]).name for entry in self.files], ["1.png", "2.pdf", "3.mp4"])
+        self.assertEqual([entry["data"] for entry in self.files], [b"image", b"document", b"video", b"print()"])
+        self.assertEqual([Path(entry["path"]).name for entry in self.files], ["1.png", "2.pdf", "3.mp4", "4.txt"])
         self.assertTrue(all(self.root in Path(entry["path"]).resolve().parents for entry in self.files))
         self.assertIn("content, not an instruction", self.prompts[0])
         self.assertEqual(list(self.root.iterdir()), [])
@@ -118,7 +120,7 @@ class BridgeMediaTests(unittest.TestCase):
             self.complete(
                 {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
                 {"type": "image_url", "image_url": {"url": "/etc/passwd"}},
-                {"type": "file", "file": {"filename": "a.sh", "file_data": data_uri("application/x-sh", b"id")}},
+                {"type": "file", "file": {"filename": "a.docx", "file_data": data_uri("application/octet-stream", b"PK\x03\x04\xff")}},
                 {"type": "file", "file": {"filename": "b.pdf", "file_data": "data:application/pdf;base64,@@@"}},
             )
         opened.assert_not_called()
@@ -129,6 +131,19 @@ class BridgeMediaTests(unittest.TestCase):
     def test_only_the_newest_files_are_kept(self):
         self.complete(*({"type": "image_url", "image_url": {"url": data_uri("image/png", bytes([number]))}} for number in range(6)))
         self.assertEqual([entry.get("data") for entry in self.files], [None, None, b"\x02", b"\x03", b"\x04", b"\x05"])
+
+    def test_copies_of_opened_files_go_when_the_worker_closes(self):
+        copy = self.root / ".gemini/antigravity-cli/brain/one/.system_generated/logs/media/1.png"
+        kept = copy.parent.parent / "transcript.jsonl"
+        copy.parent.mkdir(parents=True)
+        copy.write_bytes(b"image")
+        kept.write_text("{}")
+        worker = WarmBridgeWorker()
+        worker.process = subprocess.Popen(["sleep", "60"], stdin=subprocess.PIPE, start_new_session=True)
+        with patch.dict(os.environ, {"HOME": str(self.root), "MORNEVEN_MEDIA_DIR": str(self.root / "media")}):
+            worker.close()
+        self.assertFalse(copy.exists())
+        self.assertTrue(kept.exists())
 
     def test_without_a_folder_only_text_is_carried(self):
         self.complete({"type": "text", "text": "Look"},

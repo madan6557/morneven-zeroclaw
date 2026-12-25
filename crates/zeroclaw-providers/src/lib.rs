@@ -21,6 +21,7 @@ pub mod auth;
 pub mod azure_openai;
 pub mod bedrock;
 pub mod catalog;
+pub mod chat_files;
 pub mod compatible;
 pub mod copilot;
 pub mod factory;

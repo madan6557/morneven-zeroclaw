@@ -17,7 +17,7 @@ const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
 const TELEGRAM_CONTINUATION_OVERHEAD: usize = 30;
 const TELEGRAM_ACK_REACTIONS: &[&str] = &["⚡️", "👌", "👀", "🔥", "👍"];
 
-/// Metadata for an incoming document or photo attachment.
+/// Metadata for an incoming document, photo or video attachment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IncomingAttachment {
     file_id: String,
@@ -27,11 +27,12 @@ struct IncomingAttachment {
     kind: IncomingAttachmentKind,
 }
 
-/// The kind of incoming attachment (document vs photo).
+/// The kind of incoming attachment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum IncomingAttachmentKind {
     Document,
     Photo,
+    Video,
 }
 const TELEGRAM_BIND_COMMAND: &str = "/bind";
 /// Telegram Bot API allows at most 100 commands via setMyCommands.
@@ -1855,14 +1856,14 @@ impl TelegramChannel {
 
         let is_group = Self::is_group_message(message);
         if self.mention_only && is_group {
-            let mentioned_or_reply = self
-                .bot_username
-                .lock()
-                .as_deref()
-                .is_some_and(|bot_username| {
-                    Self::contains_bot_mention(text, bot_username)
-                        || Self::is_reply_to_bot(message, bot_username)
-                });
+            let mentioned_or_reply =
+                self.bot_username
+                    .lock()
+                    .as_deref()
+                    .is_some_and(|bot_username| {
+                        Self::contains_bot_mention(text, bot_username)
+                            || Self::is_reply_to_bot(message, bot_username)
+                    });
             if !mentioned_or_reply {
                 return;
             }
@@ -2050,7 +2051,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
         Some((file_id, duration))
     }
 
-    /// Extract attachment metadata from an incoming Telegram message (document or photo).
+    /// Extract attachment metadata from an incoming Telegram message (document, photo or video).
     ///
     /// Returns `None` for text-only, voice, and other unsupported message types.
     fn parse_attachment_metadata(message: &serde_json::Value) -> Option<IncomingAttachment> {
@@ -2093,12 +2094,29 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             });
         }
 
+        // A round video message has no name and no caption.
+        if let Some(video) = message.get("video").or_else(|| message.get("video_note")) {
+            return Some(IncomingAttachment {
+                file_id: video.get("file_id")?.as_str()?.to_string(),
+                file_name: video
+                    .get("file_name")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from),
+                file_size: video.get("file_size").and_then(serde_json::Value::as_u64),
+                caption: message
+                    .get("caption")
+                    .and_then(serde_json::Value::as_str)
+                    .map(String::from),
+                kind: IncomingAttachmentKind::Video,
+            });
+        }
+
         None
     }
 
-    /// Attempt to parse a Telegram update as a document/photo attachment.
+    /// Attempt to parse a Telegram update as a document, photo or video attachment.
     ///
-    /// Downloads the file to `{workspace_dir}/telegram_files/` and returns a
+    /// Downloads the file to a new folder in `{workspace_dir}/telegram_files/` and returns a
     /// `ChannelMessage` with the local file path. Returns `None` if the message
     /// is not an attachment, workspace_dir is not configured, or the file exceeds
     /// size limits.
@@ -2175,7 +2193,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
             None
         })?;
 
-        let save_dir = workspace.join("telegram_files");
+        let save_dir = zeroclaw_providers::chat_files::new_folder(workspace);
         if let Err(e) = tokio::fs::create_dir_all(&save_dir).await {
             ::zeroclaw_log::record!(
                 WARN,
@@ -2218,11 +2236,17 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
         // Determine local filename
         let local_filename = match &attachment.file_name {
-            Some(name) => name.clone(),
+            Some(name) => zeroclaw_providers::chat_files::safe_name(name),
             None => {
-                // For photos, derive extension from Telegram file path
-                let ext = tg_file_path.rsplit('.').next().unwrap_or("jpg");
-                format!("photo_{chat_id}_{message_id}.{ext}")
+                let (label, usual) = match attachment.kind {
+                    IncomingAttachmentKind::Video => ("video", "mp4"),
+                    _ => ("photo", "jpg"),
+                };
+                let ext = Path::new(&tg_file_path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or(usual);
+                format!("{label}_{chat_id}_{message_id}.{ext}")
             }
         };
 
@@ -7132,6 +7156,32 @@ mod tests {
     }
 
     #[test]
+    fn parse_attachment_metadata_detects_video() {
+        for (message, name, caption) in [
+            (
+                serde_json::json!({
+                    "video": {"file_id": "clip", "file_name": "trip.mp4", "file_size": 5000},
+                    "caption": "Look"
+                }),
+                Some("trip.mp4"),
+                Some("Look"),
+            ),
+            (
+                serde_json::json!({"video_note": {"file_id": "clip", "file_size": 5000}}),
+                None,
+                None,
+            ),
+        ] {
+            let att = TelegramChannel::parse_attachment_metadata(&message).unwrap();
+            assert_eq!(att.kind, IncomingAttachmentKind::Video);
+            assert_eq!(att.file_id, "clip");
+            assert_eq!(att.file_size, Some(5000));
+            assert_eq!(att.file_name.as_deref(), name);
+            assert_eq!(att.caption.as_deref(), caption);
+        }
+    }
+
+    #[test]
     fn parse_attachment_metadata_returns_none_for_text() {
         let message = serde_json::json!({
             "text": "Hello world"
@@ -8049,7 +8099,9 @@ mod tests {
         let mock_server = MockServer::start().await;
         Mock::given(method("POST"))
             .and(path_regex(r"/bot[^/]+/sendMessage$"))
-            .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })))
+            .respond_with(
+                ResponseTemplate::new(200).set_body_json(serde_json::json!({ "ok": true })),
+            )
             .expect(0)
             .mount(&mock_server)
             .await;
