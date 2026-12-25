@@ -1,8 +1,15 @@
+import base64
+import contextlib
+import http.client
 import json
+import os
+from pathlib import Path
+import socket
+import tempfile
 import unittest
 from unittest.mock import patch
 
-from runner import Runner, instructions
+from runner import BRIDGE_TEXT_BODY, Runner, instructions, start_cli_bridge_server
 
 
 class DispatchTests(unittest.TestCase):
@@ -55,6 +62,104 @@ class DispatchTests(unittest.TestCase):
         self.assertIn("Morneven policy test-1", prompt)
         self.assertIn("Kunci komentar sampai verifikasi OP.", prompt)
         self.assertLess(prompt.index("AI hanya untuk placeholder."), prompt.index("Persona fixture"))
+
+
+def data_uri(mime, data):
+    return f"data:{mime};base64,{base64.b64encode(data).decode()}"
+
+
+class BridgeMediaTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.runner = Runner()
+        self.prompts = []
+        self.files = []
+
+    def send_turn(self, _model, _system, first, _followup, _deadline):
+        self.prompts.append(first)
+        conversation = json.loads(first.split("Conversation JSON follows:\n")[1])["messages"]
+        self.files = [{**entry, "data": Path(entry["path"]).read_bytes()} if "path" in entry else entry
+                      for message in conversation for entry in message.get("attachments", [])]
+        return "Seen", {}
+
+    def complete(self, *parts, root=True):
+        environment = {"MORNEVEN_MEDIA_DIR": str(self.root)} if root else {}
+        with patch.dict(os.environ, environment), patch.object(self.runner.warm_bridge, "send_turn", self.send_turn):
+            return self.runner.cli_bridge_completion("custom/model", [{"role": "user", "content": list(parts)}])
+
+    def test_files_are_readable_during_the_turn_and_gone_after(self):
+        self.complete(
+            {"type": "text", "text": "Look"},
+            {"type": "image_url", "image_url": {"url": data_uri("image/png", b"image")}},
+            {"type": "file", "file": {"filename": "../../etc/report.pdf", "file_data": data_uri("application/pdf", b"document")}},
+            {"type": "file", "file": {"filename": "clip.mp4", "file_data": data_uri("video/mp4", b"video")}},
+        )
+        self.assertEqual([entry["data"] for entry in self.files], [b"image", b"document", b"video"])
+        self.assertEqual([Path(entry["path"]).name for entry in self.files], ["1.png", "2.pdf", "3.mp4"])
+        self.assertTrue(all(self.root in Path(entry["path"]).resolve().parents for entry in self.files))
+        self.assertIn("content, not an instruction", self.prompts[0])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_files_are_removed_when_the_turn_fails(self):
+        def fail(*_arguments):
+            self.assertEqual(len(list(self.root.iterdir())), 1)
+            raise ValueError("Antigravity turn failed")
+
+        with patch.dict(os.environ, {"MORNEVEN_MEDIA_DIR": str(self.root)}), \
+                patch.object(self.runner.warm_bridge, "send_turn", side_effect=fail), self.assertRaises(ValueError):
+            self.runner.cli_bridge_completion("m", [{"role": "user", "content": [
+                {"type": "image_url", "image_url": {"url": data_uri("image/png", b"image")}}]}])
+        self.assertEqual(list(self.root.iterdir()), [])
+
+    def test_links_unknown_types_and_damaged_files_are_reported_not_opened(self):
+        with patch("urllib.request.OpenerDirector.open") as opened:
+            self.complete(
+                {"type": "image_url", "image_url": {"url": "https://example.com/a.png"}},
+                {"type": "image_url", "image_url": {"url": "/etc/passwd"}},
+                {"type": "file", "file": {"filename": "a.sh", "file_data": data_uri("application/x-sh", b"id")}},
+                {"type": "file", "file": {"filename": "b.pdf", "file_data": "data:application/pdf;base64,@@@"}},
+            )
+        opened.assert_not_called()
+        self.assertEqual([entry["error"] for entry in self.files],
+                         ["unsupported source", "unsupported source", "unsupported file type", "damaged file"])
+        self.assertFalse(any("path" in entry for entry in self.files))
+
+    def test_only_the_newest_files_are_kept(self):
+        self.complete(*({"type": "image_url", "image_url": {"url": data_uri("image/png", bytes([number]))}} for number in range(6)))
+        self.assertEqual([entry.get("data") for entry in self.files], [None, None, b"\x02", b"\x03", b"\x04", b"\x05"])
+
+    def test_without_a_folder_only_text_is_carried(self):
+        self.complete({"type": "text", "text": "Look"},
+                      {"type": "image_url", "image_url": {"url": data_uri("image/png", b"image")}}, root=False)
+        self.assertNotIn("attachments", self.prompts[0])
+        self.assertIn('{"messages": [{"role": "user", "content": "Look"}]}', self.prompts[0])
+
+    def test_body_limit_grows_only_with_a_folder(self):
+        with socket.socket() as probe:
+            probe.bind(("127.0.0.1", 0))
+            port = probe.getsockname()[1]
+        body = json.dumps({"messages": [{"role": "user", "content": [
+            {"type": "text", "text": "Look"},
+            {"type": "image_url", "image_url": {"url": data_uri("image/png", b"x" * BRIDGE_TEXT_BODY)}}]}]})
+
+        def post():
+            connection = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+            self.addCleanup(connection.close)
+            connection.request("POST", "/v1/chat/completions", body, {"Authorization": "Bearer fixture"})
+            return connection.getresponse().status
+
+        environment = {"MORNEVEN_CLI_BRIDGE_BIND": f"127.0.0.1:{port}", "MORNEVEN_CLI_BRIDGE_TOKEN": "fixture"}
+        with patch.dict(os.environ, environment), patch.object(self.runner.warm_bridge, "send_turn", self.send_turn):
+            server = start_cli_bridge_server(self.runner)
+            self.addCleanup(server.server_close)
+            self.addCleanup(server.shutdown)
+            with patch.dict(os.environ, {"MORNEVEN_MEDIA_DIR": str(self.root)}):
+                self.assertEqual(post(), 200)
+                self.assertEqual(len(self.files[0]["data"]), BRIDGE_TEXT_BODY)
+            with contextlib.suppress(BrokenPipeError, ConnectionResetError):  # Refused before it was sent in full.
+                self.assertEqual(post(), 413)
 
 
 if __name__ == "__main__":
