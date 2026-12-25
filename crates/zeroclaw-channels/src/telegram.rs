@@ -2022,10 +2022,7 @@ Allowlist Telegram username (without '@') or numeric user ID.",
 
     /// Download a file from the Telegram CDN.
     async fn download_file(&self, file_path: &str) -> anyhow::Result<Vec<u8>> {
-        let url = format!(
-            "https://api.telegram.org/file/bot{}/{file_path}",
-            self.bot_token
-        );
+        let url = format!("{}/file/bot{}/{file_path}", self.api_base, self.bot_token);
         let resp = self
             .http_client()
             .get(&url)
@@ -7153,6 +7150,91 @@ mod tests {
         assert!(att.file_name.is_none());
         assert!(att.file_size.is_none());
         assert!(att.caption.is_none());
+    }
+
+    #[tokio::test]
+    async fn received_documents_and_videos_reach_the_model() {
+        use wiremock::matchers::{method, path, query_param};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        for (id, remote, content) in [
+            ("doc", "documents/file_1.pdf", "a document"),
+            ("clip", "videos/file_2.mp4", "a video"),
+        ] {
+            Mock::given(method("GET"))
+                .and(path("/bottoken/getFile"))
+                .and(query_param("file_id", id))
+                .respond_with(ResponseTemplate::new(200).set_body_json(
+                    serde_json::json!({"ok": true, "result": {"file_path": remote}}),
+                ))
+                .mount(&server)
+                .await;
+            Mock::given(method("GET"))
+                .and(path(format!("/file/bottoken/{remote}")))
+                .respond_with(ResponseTemplate::new(200).set_body_string(content))
+                .mount(&server)
+                .await;
+        }
+        let workspace = tempfile::tempdir().unwrap();
+        let ch = TelegramChannel::new(
+            "token".into(),
+            "telegram_test_alias",
+            Arc::new(|| vec!["alice".into()]),
+            false,
+        )
+        .with_api_base(server.uri())
+        .with_workspace_dir(workspace.path().to_path_buf());
+        let update = |kind: &str, media: serde_json::Value| {
+            serde_json::json!({"message": {
+                "message_id": 7,
+                kind: media,
+                "caption": "Look",
+                "from": {"id": 1, "username": "alice"},
+                "chat": {"id": 456, "type": "private"}
+            }})
+        };
+
+        for (kind, media, name, content) in [
+            (
+                "document",
+                serde_json::json!({"file_id": "doc", "file_name": "../../my report.pdf"}),
+                "my report.pdf",
+                &b"a document"[..],
+            ),
+            (
+                "video",
+                serde_json::json!({"file_id": "clip"}),
+                "video_456_7.mp4",
+                &b"a video"[..],
+            ),
+        ] {
+            let parsed = ch
+                .try_parse_attachment_message(&update(kind, media))
+                .await
+                .unwrap();
+            let mut messages = [zeroclaw_providers::ChatMessage::user(parsed.content)];
+            zeroclaw_providers::chat_files::attach(&mut messages).await;
+            let (text, files) = zeroclaw_providers::chat_files::take(&messages[0].content);
+            assert_eq!(text, format!("[Document: {name}]\n\nLook"));
+            assert_eq!(files.len(), 1);
+            assert_eq!(files[0].name, name);
+            let data = files[0].data_uri.split_once(',').unwrap().1;
+            use base64::Engine as _;
+            assert_eq!(
+                base64::engine::general_purpose::STANDARD
+                    .decode(data)
+                    .unwrap(),
+                content
+            );
+        }
+
+        let large = serde_json::json!({"file_id": "clip", "file_size": 21 * 1024 * 1024});
+        assert!(
+            ch.try_parse_attachment_message(&update("video", large))
+                .await
+                .is_none()
+        );
     }
 
     #[test]
